@@ -41,6 +41,7 @@
 static const char about_text[] = "\e#About\n"
                                  "CEPAS Reader\n"
                                  "Version " FAP_VERSION "\n"
+                                 "Author: smolbun\n"
                                  "Reads CEPAS cards\n"
                                  "(Singapore): EZ-Link\n"
                                  "and NETS FlashPay.\n"
