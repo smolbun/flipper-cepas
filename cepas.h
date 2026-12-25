@@ -68,6 +68,8 @@ typedef struct {
     size_t raw_purse_len;
     uint8_t raw_history[CEPAS_MAX_TXNS * CEPAS_TXN_SIZE];
     size_t raw_history_len;
+    char nfc_type; /* ISO 14443-4 'A' or 'B', 0 if unknown */
+    uint32_t read_ms; /* 0 for a saved card */
 
     CepasPurse purse;
     CepasTxn txns[CEPAS_MAX_TXNS];
@@ -92,7 +94,7 @@ const char* cepas_txn_type_name(uint8_t type);
 /* "1009 1234 5678 9012" (needs 20 bytes). */
 void cepas_format_can(const uint8_t can[8], char* out, size_t out_size);
 
-/* "$12.34", "-$1.20", or "+$10.00" when show_plus is set. */
+/* "S$12.34", "-S$1.20", or "+S$10.00" when show_plus is set. */
 void cepas_format_amount(int32_t cents, bool show_plus, char* out, size_t out_size);
 
 /* Station name for a 3-character code ("PGL" -> "Punggol"), or NULL. */

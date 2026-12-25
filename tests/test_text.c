@@ -56,33 +56,44 @@ int main(void) {
     CHECK(card.issuer == CepasIssuerEzLink && card.txn_count == 1);
 
     char text[CEPAS_RAW_TEXT_SIZE];
-    cepas_format_info(&card, false, "", "", text, CEPAS_INFO_SIZE);
-    CHECK(strncmp(text, "\e#EZ-Link\nCard number:\n\e*1000 5678 9012 3456\n", 45) == 0);
-    CHECK(strstr(text, "\nBalance: $12.30\nPurse: enabled\nAuto-load: off\n"));
-    CHECK(strstr(text, "\nExpires: 31 Jul 2030\n"));
-    CHECK(strstr(text, "\nHistory: 1\nLog records: 1\nLast: MRT -$1.59\n21 Nov 2025, 18:42\n"));
-    CHECK(strstr(text, "\nUID:\n\e*01020304\nCSN:\n\e*0000000000000000\n"));
-    CHECK(!strstr(text, "File:"));
+    cepas_format_info(&card, false, "", text, CEPAS_INFO_SIZE);
+    CHECK(strncmp(text, "\e#EZ-Link\nCAN:\n\e*1000 5678 9012 3456\n", 37) == 0);
+    CHECK(strstr(text, "\nBalance: S$12.30\nPurse: enabled\nAuto-load: off\n"));
+    CHECK(strstr(text, "\nExpires: 2030-07-31\nIssued: 1995-01-01\n"));
+    CHECK(strstr(text, "\nHistory: 1 record\nLog records: 1\nLast: MRT -S$1.59\n2025-11-21 18:42\nUID:"));
+    CHECK(strstr(text, "\nUID:\n\e*01 02 03 04\nCSN:\n\e*0000000000000000\n"));
+    card.nfc_type = 'B';
+    card.read_ms = 62;
+    cepas_format_info(&card, false, "", text, CEPAS_INFO_SIZE);
+    CHECK(strstr(text, "\nRead over Type B\nRead in 62 ms\nUID:"));
+    card.read_ms = 1290;
+    cepas_format_info(&card, false, "", text, CEPAS_INFO_SIZE);
+    CHECK(strstr(text, "\nRead in 1.2s\n"));
 
     card.raw_purse[1] = CEPAS_STATUS_AUTOLOAD;
     card.raw_purse[6] = 0x13;
     card.raw_purse[7] = 0x88;
     card.history = CepasHistoryPartial;
     CHECK(cepas_card_decode(&card));
-    cepas_format_info(&card, true, "My card", "2026-12-25 10:20", text, CEPAS_INFO_SIZE);
-    CHECK(strstr(text, "\nFile: My card\nSaved: 2026-12-25 10:20\n"));
-    CHECK(strstr(text, "\nPurse: disabled\nAuto-load: $50.00\nExpired: 31 Jul 2030\n"));
-    CHECK(strstr(text, "\nHistory: 1 (incomplete)\n"));
+    cepas_format_info(&card, true, "2026-12-25 10:20:30", text, CEPAS_INFO_SIZE);
+    CHECK(strstr(text, "\nSaved: 2026-12-25\nUID:"));
+    CHECK(strstr(text, "\nPurse: disabled\nAuto-load: S$50.00\nExpired: 2030-07-31\n"));
+    CHECK(strstr(text, "\nHistory: 1 (partial)\n"));
 
     cepas_format_raw(&card, text, sizeof(text));
-    CHECK(strncmp(text, "Purse (62 bytes)\n0202 0004 CE00 1388\n1000 ", 42) == 0);
+    CHECK(strncmp(text, "Purse (62 bytes):\n0202 0004 CE00 1388\n1000 ", 43) == 0);
     CHECK(strstr(
         text,
-        "\n\nHistory (16 bytes)\n30FF FF61 3A1A C1F8\n4A55 522D 4F52 4320\n\nUID\n0102 0304\n"));
+        "\n\nHistory (16 bytes):\n30FF FF61 3A1A C1F8\n4A55 522D 4F52 4320\n\nUID:\n0102 0304\n"));
     card.history = CepasHistoryMissing;
     cepas_format_raw(&card, text, sizeof(text));
-    CHECK(strstr(text, "\n\nHistory not read\n\nUID\n"));
-    cepas_format_info(&card, false, "", "", text, CEPAS_INFO_SIZE);
+    CHECK(strstr(text, "\n\nHistory: not read\n\nUID:\n"));
+    card.raw_purse[1] = 0;
+    memset(&card.raw_purse[46], 0, 16);
+    CHECK(cepas_card_decode(&card));
+    cepas_format_info(&card, false, "", text, CEPAS_INFO_SIZE);
+    CHECK(strstr(text, "\nAuto-load: off\n(amount S$50.00)\n"));
+    CHECK(strstr(text, "\nLast: none\n"));
     CHECK(strstr(text, "\nHistory: not read\n"));
 
     CepasCard big = card;
@@ -91,14 +102,17 @@ int main(void) {
     big.raw_purse_len = sizeof(big.raw_purse);
     big.raw_history_len = sizeof(big.raw_history);
     big.purse.balance = big.purse.autoload = big.purse.last_txn.amount = -8388608;
+    big.purse.has_last_txn = true;
+    big.nfc_type = 'B';
+    big.read_ms = UINT32_MAX;
     char name[64];
     memset(name, 'W', sizeof(name));
     name[63] = '\0';
     cepas_format_raw(&big, text, sizeof(text));
     CHECK(strcmp(&text[strlen(text) - 5], "0000\n") == 0);
-    cepas_format_info(&big, true, name, name, text, CEPAS_INFO_SIZE);
-    CHECK(strcmp(&text[strlen(text) - 15], "Status byte: 02") == 0);
-    cepas_format_info(&big, true, name, name, text, 40);
+    cepas_format_info(&big, true, name, text, CEPAS_INFO_SIZE);
+    CHECK(strcmp(&text[strlen(text) - 34], "Status byte: 0x00\nIssuer data: 0 B") == 0);
+    cepas_format_info(&big, true, name, text, 40);
     CHECK(strlen(text) == 39);
 
     cepas_default_name(&card, 0, name, CEPAS_NAME_SIZE);

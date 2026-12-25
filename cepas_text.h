@@ -11,11 +11,11 @@ void cepas_format_date(uint32_t wallclock, char* out, size_t out_size);
 /* "16:41" */
 void cepas_format_time(uint32_t wallclock, char* out, size_t out_size);
 
-/* Card Info page, in the markup of the firmware's text scroll element. */
+/* Card Info page, in the markup of the firmware's text scroll element. saved is when the card
+ * was saved, or "". */
 void cepas_format_info(
     const CepasCard* card,
     bool expired,
-    const char* file,
     const char* saved,
     char* out,
     size_t out_size);

@@ -18,8 +18,7 @@ static void demo_txn(CepasTxn* t, uint8_t type, int32_t amount, uint32_t time, c
     snprintf(t->user_data, sizeof(t->user_data), "%s", ud);
 }
 
-static void demo_fill(App* app) {
-    CepasCard* c = &app->card;
+static void demo_fill(CepasCard* c) {
     memset(c, 0, sizeof(*c));
     static const uint8_t can[8] = {0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56};
     memcpy(c->purse.can, can, 8);
@@ -45,20 +44,23 @@ static void demo_fill(App* app) {
     c->purse.log_count = 8;
     c->purse.last_txn = c->txns[0];
     c->purse.has_last_txn = true;
-    app->state = AppStateResult;
-    app->page = 0;
-    app->hist_sel = 0;
 }
 
-int32_t cepas_app(void* p) {'''
-assert "int32_t cepas_app(void* p) {" in s
-s = s.replace("int32_t cepas_app(void* p) {", demo, 1)
-old = "    app->nfc = nfc_alloc();\n    start_scan(app);"
+static void start_scanner(App* app) {'''
+old = "static void start_scanner(App* app) {"
 assert old in s
-s = s.replace(old, "    app->nfc = nfc_alloc();\n    demo_fill(app);")
-# Never touch real cards in the demo: the scan screen shows, but no scanner runs.
+s = s.replace(old, demo, 1)
+# Never touch real cards in the demo: the first scan ends at once with the made-up card, later
+# ones only show the scan screen.
 old2 = "    nfc_scanner_start(app->scanner, scanner_callback, app);"
 assert old2 in s
-s = s.replace(old2, "    UNUSED(scanner_callback); /* demo: no real scanning */")
+s = s.replace(old2, '''    UNUSED(scanner_callback);
+    static bool shown = false;
+    if(shown) return;
+    shown = true;
+    demo_fill(&app->work_card);
+    app->read_status = CepasReadOk;
+    AppEvent done = {.type = AppEventReadDone};
+    furi_message_queue_put(app->queue, &done, 0);''')
 open(p, "w", encoding="utf-8").write(s)
 print("demo copy ready at", dst)

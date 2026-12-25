@@ -149,7 +149,7 @@ void cepas_format_amount(int32_t cents, bool show_plus, char* out, size_t out_si
     snprintf(
         out,
         out_size,
-        "%s$%lu.%02lu",
+        "%sS$%lu.%02lu",
         sign,
         (unsigned long)(mag / 100),
         (unsigned long)(mag % 100));
