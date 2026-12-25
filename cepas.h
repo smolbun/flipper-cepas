@@ -17,6 +17,11 @@
 #define CEPAS_MAX_TXNS      30
 #define CEPAS_TXN_SIZE      16
 #define CEPAS_PURSE_MIN_LEN 42 /* the last transaction after it is optional */
+#define CEPAS_PURSE_MAX_LEN 256
+#define CEPAS_UID_MAX_LEN   10
+
+#define CEPAS_STATUS_ENABLED  0x01
+#define CEPAS_STATUS_AUTOLOAD 0x02
 
 /* 1995-01-01 00:00 expressed as a UTC Unix time. CEPAS times count from
  * 1995-01-01 00:00 Singapore time, so adding this gives Singapore wall-clock
@@ -57,6 +62,13 @@ typedef enum {
 } CepasHistory;
 
 typedef struct {
+    uint8_t uid[CEPAS_UID_MAX_LEN];
+    size_t uid_len;
+    uint8_t raw_purse[CEPAS_PURSE_MAX_LEN];
+    size_t raw_purse_len;
+    uint8_t raw_history[CEPAS_MAX_TXNS * CEPAS_TXN_SIZE];
+    size_t raw_history_len;
+
     CepasPurse purse;
     CepasTxn txns[CEPAS_MAX_TXNS];
     size_t txn_count;
@@ -68,6 +80,8 @@ bool cepas_parse_purse(const uint8_t* data, size_t len, CepasPurse* out);
 void cepas_parse_txn(const uint8_t* data, CepasTxn* out);
 /* Skips unused slots (all 00 or all FF). */
 size_t cepas_parse_history(const uint8_t* data, size_t len, CepasTxn* out, size_t max);
+/* Decodes the raw bytes. Keeps card->issuer if the card number does not tell. */
+bool cepas_card_decode(CepasCard* card);
 
 CepasIssuer cepas_issuer(const CepasPurse* purse);
 const char* cepas_issuer_name(CepasIssuer issuer);

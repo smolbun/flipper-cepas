@@ -1,4 +1,6 @@
 Unreleased:
+- Cards can be saved, reopened, renamed and deleted. Press Left on the scan screen for the saved cards, or Left on the balance page for the card menu.
+- Added Card Info (purse details, dates, UID) and Raw Data (hex) to the card menu.
 - Fixed cards whose balance was read but whose history came up empty: the history is now read 7 transactions at a time.
 - A card still moving into place is scanned again instead of being reported as not a CEPAS card.
 - Commands that time out or get a garbled reply are sent again.

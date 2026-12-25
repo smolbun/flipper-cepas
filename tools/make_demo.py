@@ -23,10 +23,15 @@ static void demo_fill(App* app) {
     memset(c, 0, sizeof(*c));
     static const uint8_t can[8] = {0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56};
     memcpy(c->purse.can, can, 8);
+    static const uint8_t csn[8] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18};
+    memcpy(c->purse.csn, csn, 8);
+    memcpy(c->uid, can, 4);
+    c->uid_len = 4;
     c->purse.version = 2;
     c->purse.status = 1;
     c->purse.balance = 1230;
     c->purse.expiry_days = 12995; /* 31 Jul 2030 */
+    c->purse.creation_days = 9342; /* 30 Jul 2020 */
     c->issuer = CepasIssuerEzLink;
     demo_txn(&c->txns[0], 48, -159, 974832120, "CTH-PGL");
     demo_txn(&c->txns[1], 49, -63, 974794500, "BUS118");

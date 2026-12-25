@@ -11,8 +11,9 @@
 #include <input/input.h>
 #include <notification/notification_messages.h>
 #include <storage/storage.h>
-#include <datetime/datetime.h>
+#include <dialogs/dialogs.h>
 #include <toolbox/bit_buffer.h>
+#include <toolbox/path.h>
 
 #include <nfc/nfc.h>
 #include <nfc/nfc_poller.h>
@@ -21,18 +22,21 @@
 #include <nfc/protocols/iso14443_4a/iso14443_4a_poller.h>
 #include <nfc/protocols/iso14443_4b/iso14443_4b_poller.h>
 
+#include "cepas_file.h"
 #include "cepas_read.h"
+#include "cepas_text.h"
+#include "cepas_ui.h"
 #include "cepas_reader_icons.h"
 
 #define TAG "CEPAS"
 
-#define DUMP_DIR  EXT_PATH("apps_data/cepas_reader")
-#define DUMP_PATH EXT_PATH("apps_data/cepas_reader/last_read.txt")
+#define DUMP_PATH CEPAS_FILE_DIR "/last_read.txt"
 
 #define RX_MAX        512
 #define RESCANS_MAX   3
 #define HIST_PER_PAGE 2
 #define HIST_ROW_H    32
+#define NAME_TRIES    100
 
 typedef enum {
     AppStateScanning,
@@ -61,6 +65,9 @@ typedef struct {
     FuriMessageQueue* queue;
     FuriMutex* mutex;
     NotificationApp* notifications;
+    Storage* storage;
+    DialogsApp* dialogs;
+    CepasUi* ui;
 
     Nfc* nfc;
     NfcScanner* scanner;
@@ -73,6 +80,8 @@ typedef struct {
     AppState state;
     CepasCard card;
     bool expired;
+    bool opened; /* from a saved card file */
+    char name[64]; /* of the file, without folder and extension */
     const char* error_title;
     char error[96];
     uint8_t page; /* 0 = summary, 1 = history list, 2 = transaction detail */
@@ -81,6 +90,9 @@ typedef struct {
     int32_t view_target; /* where the list is scrolling to */
     int32_t cursor_px; /* current position of the selection bar */
     uint32_t tick;
+
+    FuriString* file; /* path of the saved card, empty if not saved */
+    char saved[CEPAS_SAVED_SIZE];
 
     /* Worker-side buffers (used only inside the NFC callback) */
     void* instance;
@@ -113,9 +125,8 @@ static void dump_text(App* app, const char* fmt, ...) {
 }
 
 static void save_dump(App* app) {
-    Storage* storage = furi_record_open(RECORD_STORAGE);
-    storage_simply_mkdir(storage, DUMP_DIR);
-    File* file = storage_file_alloc(storage);
+    cepas_file_prepare(app->storage);
+    File* file = storage_file_alloc(app->storage);
     if(storage_file_open(file, DUMP_PATH, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
         storage_file_write(file, furi_string_get_cstr(app->dump), furi_string_size(app->dump));
     } else {
@@ -123,7 +134,6 @@ static void save_dump(App* app) {
     }
     storage_file_close(file);
     storage_file_free(file);
-    furi_record_close(RECORD_STORAGE);
 }
 
 /* ---------- APDU exchange (NFC worker thread) ---------- */
@@ -253,12 +263,15 @@ static void start_scanner(App* app) {
 static void start_scan(App* app) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     app->state = AppStateScanning;
+    app->opened = false;
     app->page = 0;
     app->hist_sel = 0;
     app->view_px = app->view_target = app->cursor_px = 0;
     furi_mutex_release(app->mutex);
 
+    furi_string_reset(app->file);
     furi_string_reset(app->dump);
+    furi_message_queue_reset(app->queue);
     app->rescans = 0;
     start_scanner(app);
     notification_message(app->notifications, &sequence_blink_start_cyan);
@@ -347,6 +360,18 @@ static void on_detected(App* app, const AppEvent* ev) {
     nfc_poller_start(app->poller, poller_callback, app);
 }
 
+static void show_card(App* app, bool opened) {
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    app->card = app->work_card;
+    app->expired = cepas_is_expired(&app->card.purse, furi_hal_rtc_get_timestamp());
+    app->opened = opened;
+    app->state = AppStateResult;
+    app->page = 0;
+    app->hist_sel = 0;
+    app->view_px = app->view_target = app->cursor_px = 0;
+    furi_mutex_release(app->mutex);
+}
+
 static void on_read_done(App* app) {
     if(app->poller) {
         const NfcDeviceData* data = nfc_poller_get_data(app->poller);
@@ -359,6 +384,10 @@ static void on_read_done(App* app) {
                 uid = iso14443_4a_get_uid((const Iso14443_4aData*)data, &uid_len);
             }
             if(uid && uid_len) dump_hex(app, "UID", uid, uid_len);
+            if(uid && uid_len <= CEPAS_UID_MAX_LEN) {
+                memcpy(app->work_card.uid, uid, uid_len);
+                app->work_card.uid_len = uid_len;
+            }
         }
     }
     stop_poller(app);
@@ -370,35 +399,222 @@ static void on_read_done(App* app) {
     }
     notification_message(app->notifications, &sequence_blink_stop);
     notification_message(app->notifications, &sequence_success);
+    show_card(app, false);
+}
+
+/* ---------- saved cards and the card menu ---------- */
+
+static DialogMessageButton
+    ask(App* app, const char* header, const char* text, const char* left, const char* right) {
+    DialogMessage* message = dialog_message_alloc();
+    dialog_message_set_header(message, header, 64, 4, AlignCenter, AlignTop);
+    dialog_message_set_text(message, text, 64, 32, AlignCenter, AlignCenter);
+    dialog_message_set_buttons(message, left, NULL, right);
+    DialogMessageButton button = dialog_message_show(app->dialogs, message);
+    dialog_message_free(message);
+    return button;
+}
+
+static void show_file_error(App* app, const char* header, const char* text) {
+    notification_message(app->notifications, &sequence_error);
+    bool sd_ok = storage_sd_status(app->storage) == FSE_OK;
+    ask(app, header, sd_ok ? text : "Check the SD card.", "Back", NULL);
+}
+
+static void set_file(App* app, FuriString* path) {
+    FuriString* name = furi_string_alloc();
+    furi_string_set(app->file, path);
+    path_extract_filename(app->file, name, true);
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    app->card = app->work_card;
-    app->expired = cepas_is_expired(&app->card.purse, furi_hal_rtc_get_timestamp());
-    app->state = AppStateResult;
-    app->page = 0;
-    app->hist_sel = 0;
-    app->view_px = app->view_target = app->cursor_px = 0;
+    strlcpy(app->name, furi_string_get_cstr(name), sizeof(app->name));
     furi_mutex_release(app->mutex);
+    furi_string_free(name);
+}
+
+static void open_saved(App* app) {
+    stop_scanner(app);
+    notification_message(app->notifications, &sequence_blink_stop);
+
+    FuriString* path = furi_string_alloc_set(CEPAS_FILE_DIR);
+    if(!furi_string_empty(app->file)) furi_string_set(path, app->file);
+    DialogsFileBrowserOptions options;
+    dialog_file_browser_set_basic_options(&options, CEPAS_FILE_EXT, &I_cepas_10px);
+    options.base_path = CEPAS_FILE_DIR;
+    options.hide_dot_files = true;
+
+    bool opened = false;
+    if(!cepas_file_prepare(app->storage)) {
+        show_file_error(app, "Can't open folder", "The SD card may be full\nor write-protected.");
+    } else {
+        while(!opened && dialog_file_browser_show(app->dialogs, path, path, &options)) {
+            opened = cepas_file_load(
+                app->storage,
+                furi_string_get_cstr(path),
+                &app->work_card,
+                app->saved,
+                sizeof(app->saved));
+            if(!opened) {
+                show_file_error(app, "Can't open file", "It is damaged or not\na saved card.");
+            }
+        }
+    }
+
+    if(opened) {
+        set_file(app, path);
+        show_card(app, true);
+    } else {
+        start_scan(app);
+    }
+    furi_string_free(path);
+}
+
+typedef struct {
+    Storage* storage;
+    const char* dir;
+    const char* current; /* name the file already has */
+} NameCheck;
+
+static bool name_validator(const char* text, FuriString* error, void* context) {
+    const NameCheck* check = context;
+    const char* problem = cepas_name_error(text);
+    if(!problem && strcmp(text, check->current) != 0 &&
+       cepas_file_exists(check->storage, check->dir, text)) {
+        problem = "Name\ntaken!\nChoose\nanother";
+    }
+    if(problem) furi_string_set_str(error, problem);
+    return !problem;
+}
+
+/* The menu actions return true when the menu should close. */
+
+static bool save_card(App* app) {
+    char name[CEPAS_NAME_SIZE];
+    for(unsigned n = 0; n < NAME_TRIES; n++) {
+        cepas_default_name(&app->card, n, name, sizeof(name));
+        if(!cepas_file_exists(app->storage, CEPAS_FILE_DIR, name)) break;
+    }
+    NameCheck check = {.storage = app->storage, .dir = CEPAS_FILE_DIR, .current = ""};
+    if(!cepas_ui_name(app->ui, "Name the card", name, sizeof(name), name_validator, &check))
+        return false;
+
+    DateTime now;
+    furi_hal_rtc_get_datetime(&now);
+    snprintf(
+        app->saved,
+        sizeof(app->saved),
+        "%04u-%02u-%02u %02u:%02u",
+        now.year,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute);
+
+    FuriString* path = cepas_file_path(CEPAS_FILE_DIR, name);
+    bool ok = cepas_file_prepare(app->storage) &&
+              cepas_file_save(app->storage, furi_string_get_cstr(path), &app->card, app->saved);
+    if(ok) {
+        set_file(app, path);
+        notification_message(app->notifications, &sequence_success);
+        cepas_ui_popup(app->ui, "Saved!", name);
+    } else {
+        show_file_error(app, "Can't save", "The SD card may be full\nor write-protected.");
+    }
+    furi_string_free(path);
+    return ok;
+}
+
+static bool rename_card(App* app) {
+    char name[CEPAS_NAME_SIZE];
+    strlcpy(name, app->name, sizeof(name));
+    FuriString* dir = furi_string_alloc();
+    path_extract_dirname(furi_string_get_cstr(app->file), dir);
+    NameCheck check = {
+        .storage = app->storage, .dir = furi_string_get_cstr(dir), .current = app->name};
+
+    bool done = false;
+    if(cepas_ui_name(app->ui, "Rename card", name, sizeof(name), name_validator, &check)) {
+        FuriString* path = cepas_file_path(check.dir, name);
+        done = strcmp(name, app->name) == 0 ||
+               storage_common_rename(
+                   app->storage, furi_string_get_cstr(app->file), furi_string_get_cstr(path)) ==
+                   FSE_OK;
+        if(done) {
+            set_file(app, path);
+            notification_message(app->notifications, &sequence_success);
+            cepas_ui_popup(app->ui, "Renamed!", name);
+        } else {
+            show_file_error(app, "Can't rename", "The file may have been\nmoved or deleted.");
+        }
+        furi_string_free(path);
+    }
+    furi_string_free(dir);
+    return done;
+}
+
+static bool delete_card(App* app) {
+    if(ask(app, "Delete card?", app->name, "Cancel", "Delete") != DialogMessageButtonRight)
+        return false;
+    if(storage_common_remove(app->storage, furi_string_get_cstr(app->file)) != FSE_OK) {
+        show_file_error(app, "Can't delete", "The file may have been\nmoved or deleted.");
+        return false;
+    }
+    furi_string_reset(app->file);
+    cepas_ui_popup(app->ui, "Deleted", app->name);
+    return true;
+}
+
+static bool show_info(App* app) {
+    char* text = malloc(CEPAS_INFO_SIZE);
+    const char* file = furi_string_empty(app->file) ? "" : app->name;
+    cepas_format_info(&app->card, app->expired, file, app->saved, text, CEPAS_INFO_SIZE);
+    cepas_ui_text(app->ui, text);
+    free(text);
+    return false;
+}
+
+static bool show_raw(App* app) {
+    char* text = malloc(CEPAS_RAW_TEXT_SIZE);
+    cepas_format_raw(&app->card, text, CEPAS_RAW_TEXT_SIZE);
+    cepas_ui_hex(app->ui, text);
+    free(text);
+    return false;
+}
+
+typedef struct {
+    const char* label;
+    bool (*run)(App* app);
+} MenuItem;
+
+static const MenuItem unsaved_menu[] = {
+    {"Save", save_card},
+    {"Card Info", show_info},
+    {"Raw Data", show_raw},
+};
+
+static const MenuItem saved_menu[] = {
+    {"Card Info", show_info},
+    {"Raw Data", show_raw},
+    {"Rename", rename_card},
+    {"Delete", delete_card},
+};
+
+static void card_menu(App* app) {
+    bool saved = !furi_string_empty(app->file);
+    const MenuItem* items = saved ? saved_menu : unsaved_menu;
+    size_t count = saved ? COUNT_OF(saved_menu) : COUNT_OF(unsaved_menu);
+    const char* labels[COUNT_OF(saved_menu)];
+    for(size_t i = 0; i < count; i++)
+        labels[i] = items[i].label;
+
+    int32_t choice = 0;
+    do {
+        choice = cepas_ui_menu(app->ui, labels, count, choice);
+    } while(choice >= 0 && !items[choice].run(app));
+
+    if(app->opened && furi_string_empty(app->file)) open_saved(app);
 }
 
 /* ---------- drawing ---------- */
-
-static const char* const month_names[] =
-    {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-
-/* "19 Mar 2020" */
-static void format_date(uint32_t wallclock, char* out, size_t n) {
-    DateTime dt;
-    datetime_timestamp_to_datetime(wallclock, &dt);
-    const char* mon = (dt.month >= 1 && dt.month <= 12) ? month_names[dt.month - 1] : "???";
-    snprintf(out, n, "%u %s %04u", dt.day, mon, dt.year);
-}
-
-/* "16:41" */
-static void format_time(uint32_t wallclock, char* out, size_t n) {
-    DateTime dt;
-    datetime_timestamp_to_datetime(wallclock, &dt);
-    snprintf(out, n, "%02u:%02u", dt.hour, dt.minute);
-}
 
 /* Draws text cut down with "..." so it fits in max_w pixels. */
 static void draw_fit(Canvas* canvas, int32_t x, int32_t y, const char* text, uint16_t max_w) {
@@ -420,12 +636,12 @@ static void draw_fit(Canvas* canvas, int32_t x, int32_t y, const char* text, uin
     canvas_draw_str(canvas, x, y, buf);
 }
 
-static void draw_summary(Canvas* canvas, const CepasCard* card, bool expired) {
-    const CepasPurse* p = &card->purse;
+static void draw_summary(Canvas* canvas, const App* app) {
+    const CepasPurse* p = &app->card.purse;
     char buf[40];
 
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 0, 10, cepas_issuer_name(card->issuer));
+    draw_fit(canvas, 0, 10, app->opened ? app->name : cepas_issuer_name(app->card.issuer), 128);
 
     /* Balance, centred: small "$" + big digits */
     int32_t bal = p->balance;
@@ -445,16 +661,16 @@ static void draw_summary(Canvas* canvas, const CepasCard* card, bool expired) {
 
     canvas_set_font(canvas, FontSecondary);
     cepas_format_can(p->can, buf, sizeof(buf));
-    canvas_draw_str_aligned(canvas, 64, 46, AlignCenter, AlignBottom, buf);
+    canvas_draw_str_aligned(canvas, 64, 44, AlignCenter, AlignBottom, buf);
 
-    /* Bottom row: expiry left, history hint right */
-    canvas_set_font(canvas, FontSecondary);
-    DateTime dt;
-    datetime_timestamp_to_datetime(cepas_days_to_wallclock(p->expiry_days), &dt);
-    const char* mon = (dt.month >= 1 && dt.month <= 12) ? month_names[dt.month - 1] : "???";
-    snprintf(buf, sizeof(buf), "%s %s %04u", expired ? "Expired" : "Exp", mon, dt.year);
-    canvas_draw_str(canvas, 0, 61, buf);
-    canvas_draw_str_aligned(canvas, 128, 61, AlignRight, AlignBottom, "History >");
+    char date[16];
+    cepas_format_date(cepas_days_to_wallclock(p->expiry_days), date, sizeof(date));
+    const char* month_year = strchr(date, ' ') + 1;
+    snprintf(buf, sizeof(buf), "%s %s", app->expired ? "Expired" : "Exp", month_year);
+    canvas_draw_str_aligned(canvas, 64, 53, AlignCenter, AlignBottom, buf);
+
+    canvas_draw_str(canvas, 0, 62, "< More");
+    canvas_draw_str_aligned(canvas, 128, 62, AlignRight, AlignBottom, "History >");
 }
 
 static void draw_history(Canvas* canvas, const App* app) {
@@ -479,8 +695,8 @@ static void draw_history(Canvas* canvas, const App* app) {
         cepas_txn_describe(t, &tx);
         cepas_format_amount(t->amount, true, amt, sizeof(amt));
         uint32_t wc = cepas_time_to_wallclock(t->time);
-        format_date(wc, date, sizeof(date));
-        format_time(wc, time, sizeof(time));
+        cepas_format_date(wc, date, sizeof(date));
+        cepas_format_time(wc, time, sizeof(time));
 
         canvas_set_font(canvas, FontPrimary);
         canvas_draw_str(canvas, 3, yb + 10, tx.kind);
@@ -515,8 +731,8 @@ static void draw_detail(Canvas* canvas, const CepasCard* card, size_t sel) {
     cepas_txn_describe(t, &tx);
     cepas_format_amount(t->amount, true, amt, sizeof(amt));
     uint32_t wc = cepas_time_to_wallclock(t->time);
-    format_date(wc, date, sizeof(date));
-    format_time(wc, time, sizeof(time));
+    cepas_format_date(wc, date, sizeof(date));
+    cepas_format_time(wc, time, sizeof(time));
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 0, 10, tx.kind);
@@ -567,6 +783,7 @@ static void draw_callback(Canvas* canvas, void* context) {
             canvas_draw_str(canvas, 42, 28, "Hold EZ-Link or");
             canvas_draw_str(canvas, 42, 38, "NETS card to the");
             canvas_draw_str(canvas, 42, 48, "back of Flipper");
+            canvas_draw_str(canvas, 0, 62, "< Saved");
         } else {
             canvas_draw_str(canvas, 42, 33, "Reading card...");
             canvas_draw_str(canvas, 42, 43, "Keep it still");
@@ -580,7 +797,7 @@ static void draw_callback(Canvas* canvas, void* context) {
     }
     case AppStateResult:
         if(app->page == 0) {
-            draw_summary(canvas, &app->card, app->expired);
+            draw_summary(canvas, app);
         } else if(app->page == 1) {
             draw_history(canvas, app);
         } else {
@@ -644,6 +861,8 @@ static bool handle_input(App* app, const InputEvent* in) {
 
     switch(app->state) {
     case AppStateScanning:
+        if(in->key == InputKeyLeft && in->type == InputTypeShort) open_saved(app);
+        /* fallthrough */
     case AppStateReading:
         if(in->key == InputKeyBack) return false;
         break;
@@ -656,12 +875,13 @@ static bool handle_input(App* app, const InputEvent* in) {
     case AppStateResult: {
         furi_mutex_acquire(app->mutex, FuriWaitForever);
         size_t count = app->card.txn_count;
-        bool exit = false, rescan = false;
+        bool exit = false, rescan = false, menu = false;
         InputKey k = in->key;
         bool shortp = (in->type == InputTypeShort);
         if(app->page == 0) {
             if(k == InputKeyBack) exit = true;
             if(k == InputKeyOk && shortp) rescan = true;
+            if(k == InputKeyLeft && shortp) menu = true;
             if(k == InputKeyRight || k == InputKeyDown) {
                 app->page = 1;
                 hist_snap(app);
@@ -686,8 +906,12 @@ static bool handle_input(App* app, const InputEvent* in) {
             }
         }
         furi_mutex_release(app->mutex);
-        if(exit) return false;
+        if(exit) {
+            if(!app->opened) return false;
+            open_saved(app);
+        }
         if(rescan) start_scan(app);
+        if(menu) card_menu(app);
         break;
     }
     }
@@ -704,13 +928,17 @@ int32_t cepas_app(void* p) {
     app->tx = bit_buffer_alloc(64);
     app->rx = bit_buffer_alloc(RX_MAX);
     app->dump = furi_string_alloc();
+    app->file = furi_string_alloc();
     app->notifications = furi_record_open(RECORD_NOTIFICATION);
+    app->storage = furi_record_open(RECORD_STORAGE);
+    app->dialogs = furi_record_open(RECORD_DIALOGS);
 
     app->view_port = view_port_alloc();
     view_port_draw_callback_set(app->view_port, draw_callback, app);
     view_port_input_callback_set(app->view_port, input_callback, app);
     app->gui = furi_record_open(RECORD_GUI);
     gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
+    app->ui = cepas_ui_alloc(app->gui);
 
     app->nfc = nfc_alloc();
     start_scan(app);
@@ -743,10 +971,14 @@ int32_t cepas_app(void* p) {
     notification_message(app->notifications, &sequence_blink_stop);
 
     nfc_free(app->nfc);
+    cepas_ui_free(app->ui);
     gui_remove_view_port(app->gui, app->view_port);
     view_port_free(app->view_port);
     furi_record_close(RECORD_GUI);
     furi_record_close(RECORD_NOTIFICATION);
+    furi_record_close(RECORD_STORAGE);
+    furi_record_close(RECORD_DIALOGS);
+    furi_string_free(app->file);
     furi_string_free(app->dump);
     bit_buffer_free(app->rx);
     bit_buffer_free(app->tx);
