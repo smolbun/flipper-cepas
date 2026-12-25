@@ -50,12 +50,18 @@ typedef struct {
     CepasTxn last_txn;
 } CepasPurse;
 
+typedef enum {
+    CepasHistoryComplete,
+    CepasHistoryPartial,
+    CepasHistoryMissing,
+} CepasHistory;
+
 typedef struct {
     CepasPurse purse;
     CepasTxn txns[CEPAS_MAX_TXNS];
     size_t txn_count;
+    CepasHistory history;
     CepasIssuer issuer;
-    bool has_purse;
 } CepasCard;
 
 bool cepas_parse_purse(const uint8_t* data, size_t len, CepasPurse* out);
